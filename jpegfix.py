@@ -69,14 +69,12 @@ def parse_headers(d):
         p += 2 + L
     if 'scan' not in h:
         raise ValueError('no start of image data found')
-    if h['dri']:
-        raise Unsupported('files with restart markers are not handled yet')
     if not h['w'] or not h['h'] or any(not 1 <= c[k] <= 4 for c in h['comps'] for k in 'HV') or any(
             c['tq'] not in h['q'] or h['q'][c['tq']].min() < 1 or c['td'] not in h['dc'] or c['ta'] not in h['ac'] for c in h['comps']) or any(
             not good_huffman(*t, k == 'ac') for k in ('dc', 'ac') for t in h[k].values()):
         raise ValueError('header parses but its contents are damaged')
     h.update(notes=[], scan_known=True, guess_layout=False, guess_q=False, rebuilt=False)
-    snap_huffman(h, h['notes']); h['rebuilt'] = bool(h['notes'])
+    snap_huffman(h, h['notes']); h['rebuilt'] = bool(h['notes'] or h['dri'])
     return finish(h)
 
 
@@ -145,16 +143,16 @@ def salvage_headers(d, ref=None):
     """Collect whatever valid header pieces survive, wherever they are, and
     replace the missing ones. 'notes' records every substitution."""
     h = dict(q={}, dc={}, ac={}, dri=0, notes=[], rebuilt=True); notes = h['notes']
-    skip = [(p, p+len(r)) for p, r, _ in carve_thumbnails(d, min(len(d), 1 << 20))]
+    skip = [(p, p+len(r)) for p, r, _ in carve_thumbnails(d, min(len(d), 1 << 20)) if d[p:p+len(r)] == r]
     h['thumb_end'] = max([e for _, e in skip], default=0)
-    sof = sos = None; last = h['thumb_end']; p = -1
+    sof = sos = None; small = False; last = h['thumb_end']; p = -1
     while True:
         p = d.find(b'\xff', p+1)
         if p < 0 or p+4 > len(d): break
         z = next((e for a, e in skip if a <= p < e), None)
         if z: p = z-1; continue
         m = d[p+1]
-        if m not in (0xDB, 0xC4, 0xC0, 0xC1, 0xC2, 0xDA): continue
+        if m not in (0xDB, 0xC4, 0xC0, 0xC1, 0xC2, 0xDA, 0xDD): continue
         L = d[p+2] << 8 | d[p+3]; s = d[p+4:p+2+L]
         if L < 4 or len(s) != L-2: continue
         if m == 0xDB and L < 400:
@@ -181,7 +179,12 @@ def salvage_headers(d, ref=None):
             if all((x['H'], x['V']) in ((1, 1), (2, 1), (1, 2), (2, 2), (4, 1)) and x['tq'] < 4 for x in c):
                 if m == 0xC2: raise Unsupported('progressive JPEGs are not handled yet')
                 sof = (s[3] << 8 | s[4], s[1] << 8 | s[2], c); last = p+2+L
+                if max(sof[:2]) <= 320 and len(d) > 150000: sof = None; small = True
+        elif m == 0xDD and L == 4: h['dri'] = s[0] << 8 | s[1]
         elif m == 0xDA and L == 6+2*s[0] and s[0] in (1, 3) and s[-3:] == b'\0\x3f\0':
+            if small:                                   # all of this belonged to a damaged thumbnail
+                h['q'], h['dc'], h['ac'], h['dri'] = {}, {}, {}, 0; small = False; last = p+2+L
+                notes.append('tables of the damaged thumbnail ignored'); continue
             sos = [(s[2+2*i] >> 4, s[2+2*i] & 15) for i in range(s[0])]; last = p+2+L
             break
         if p > last+70000 and p > 200000: break
@@ -287,13 +290,20 @@ def carve_thumbnails(d, scan_start):
         if p < 0:
             return out
         e = d.find(b'\xff\xd9', p)
-        while 0 <= e < scan_start:
+        while 0 <= e < min(scan_start, p+65536):
             try:
                 im = Image.open(io.BytesIO(d[p:e+2])); im.load()
                 out.append((p, d[p:e+2], im.convert('RGB')))
                 break
             except Exception:
                 e = d.find(b'\xff\xd9', e+2)
+        else:                                           # its end marker is gone; the picture may still be whole
+            try:
+                im = Image.open(io.BytesIO(d[p:p+65536]+b'\xff\xd9')); w, hh = im.size
+                if max(w, hh) <= 320:
+                    im.load(); im = im.convert('RGB'); b = io.BytesIO(); im.save(b, 'JPEG', quality=95)
+                    out.append((p, b.getvalue(), im))
+            except Exception: pass
         p += 2
 
 
@@ -476,6 +486,77 @@ def best_run(x):
         s += v
         if s > best[0]: best = (s, a, i+1)
     return best[1], best[2]
+
+
+# --------------------------------------------------------- restart markers
+
+def restart_markers(d):
+    """Positions and numbers of the restart markers, or [] if the file has none."""
+    a = np.frombuffer(d, 'u1'); p = np.where((a[:-1] == 255) & (a[1:] >= 0xD0) & (a[1:] <= 0xD7))[0]
+    k = a[p+1].astype(int)-0xD0
+    ok = len(p) > 30 and ((np.diff(k) % 8) == 1).mean() > 0.5
+    return list(zip(p.tolist(), k.tolist())) if ok else []
+
+
+def restart_salvage(d, h, marks, ref, log):
+    """Every stretch between two markers decodes on its own, with its true colour,
+    and the marker gives its number modulo 8. Keep the stretches that decode to
+    exactly the right length, then settle the multiples of 8 by the number of bytes
+    lost, the row above and the thumbnail."""
+    dec = Decoder(h); N = h['mx']*h['my']; segs = []
+    end = d.rfind(b'\xff\xd9'); end = end if end > marks[-1][0] else len(d)
+    todo = [(p+2, q, (k+1) % 8, l) for (p, k), (q, l) in zip(marks, marks[1:]+[(end, None)])]
+    if h['scan_known'] and 0 < h['scan'] < marks[0][0]: todo.insert(0, (h['scan'], marks[0][0], 0, marks[0][1]))
+    raw = []
+    for a, b, k, l in todo:
+        if not 4 <= b-a < 60000: continue
+        bs = Bits(d[a:b]); co, _, _, stop = dec.run(bs, 0)
+        left = bs.n-stop
+        if co and 0 <= left < 8 and (bs.w[stop >> 3] >> 24) & ((1 << left)-1) == (1 << left)-1:
+            raw.append((a, b, k, l, co))
+    if not raw: raise Unsupported('no picture data could be found between the restart markers')
+    cnt = np.bincount([len(r[4]) for r in raw]); step = h['dri'] or int(cnt.argmax()); total = -(-N//step)
+    for a, b, k, l, co in raw:
+        if len(co) == step and (l is None or l == k): segs.append((a, b, k, accumulate(h, np.array(co))))
+    log(f'restart marker every {step} units; {len(segs)} of {total} stretches decode')
+    blocks = []
+    for s in segs:
+        if blocks and s[0]-blocks[-1][-1][1] == 2 and (s[2]-blocks[-1][-1][2]) % 8 == 1: blocks[-1].append(s)
+        else: blocks.append([s])
+    blocks = [b for b in blocks if len(b) > 1 or len(blocks) < 3]
+    size = np.median([b-a for a, b, *_ in segs])+2
+    for b in blocks:
+        n = [s[1]-s[0]+2 for s in b]; b_ = np.concatenate([s[3] for s in b])
+        b[:] = [dict(a=b[0][0], z=b[-1][1], k=b[0][2], n=len(b), co=b_, m=mcu_means(h, b_), w=wrap_fit(edge_steps(h, b_), h['mx']) if len(b_) > h['mx'] else None, d0=np.mean(n[:60]), d1=np.mean(n[-60:]))]
+    blocks = [b[0] for b in blocks]
+    # beam search over positions; each state remembers the colours laid down so far
+    beam = [(0.0, 0, np.full((N, len(h['comps'])), np.nan), [])]; pz = h['scan'] if h['scan_known'] else 0; pd = blocks[0]['d0']
+    for bi, b in enumerate(blocks):
+        e = max(0, (b['a']-2-pz)/((pd+b['d0'])/2)); sig = 0.12*e+1.0 if bi or h['scan_known'] else 0.3*e+60
+        rest = sum(x['n'] for x in blocks[bi:]); new = []
+        for c, nxt, pic, ps in beam:
+            for i in range(max(nxt, int(nxt+e-5*sig)), min(total-rest, int(nxt+e+5*sig)+1)+1):
+                if i % 8 != b['k']: continue
+                u = i*step; m = b['m'][:N-u]; L = min(len(m), 3*h['mx']); idx = u+np.arange(L)
+                up = np.full((L, m.shape[1]), np.nan); ok = idx >= h['mx']; up[ok] = pic[idx[ok]-h['mx']]
+                up[h['mx']:] = m[:L-h['mx']] if L > h['mx'] else up[h['mx']:]
+                g = ~np.isnan(up[:, 0]); g[h['mx']:] = False
+                cost = c+0.5*((i-nxt-e)/sig)**2
+                if g.sum() > 7: cost += 0.3*g.sum()*np.log(np.abs(up[g]-m[:L][g]).clip(0, 60).mean()+1)-0.3*g.sum()*np.log(6)
+                if b['w'] is not None: cost += b['w'][u % h['mx']]
+                if ref is not None: cost += 0.15*len(m)*np.log(np.abs(ref[u:u+len(m)]-m).clip(0, 60).mean()+1)
+                if bi == len(blocks)-1: r = (end-b['z'])/b['d1']; cost += 0.5*((total-i-b['n']-r)/(0.12*r+1))**2
+                new.append((cost, i, u, m, pic, ps, b['n']))
+        if not new: b['skip'] = True; continue
+        new.sort(key=lambda x: x[0]); beam = []
+        for cost, i, u, m, pic, ps, n in new[:12]:
+            pic = pic.copy(); pic[u:u+len(m)] = m; beam.append((cost, i+n, pic, ps+[i]))
+        pz, pd = b['z'], b['d1']
+    final = np.zeros((N, len(h['layout']), 64), int); have = np.zeros(N, bool); report = []
+    for b, i in zip([b for b in blocks if not b.get('skip')], beam[0][3]):
+        u = i*step; c = b['co'][:N-u]; final[u:u+len(c)] = c; have[u:u+len(c)] = True
+        report.append(dict(bytes=(b['a'], b['z']), units=[u, u+len(c)]))
+    return final, have, report
 
 
 # ------------------------------------------------------------- the repair
@@ -795,7 +876,26 @@ def repair(path, outdir, log=print, reference=None):
     for i, (o, raw, im) in enumerate(thumbs):
         open(P(f'-thumbnail{i+1 if i else ""}.jpg'), 'wb').write(raw)
         log(f'thumbnail {im.width}x{im.height} at byte {o}')
+    whole = [t for t in thumbs if t[1] == d[t[0]:t[0]+len(t[1])]]
+    if thumbs and not whole: log('  the thumbnail is damaged, so it is saved but not used as a guide')
+    thumbs = whole
     thumb = max(thumbs, key=lambda t: t[2].width)[2] if thumbs else None
+    marks = restart_markers(d)
+    if marks:
+        if h['guess_layout']:
+            if not h.get('w'): raise Unsupported('picture size and colour layout are lost; try --reference')
+            h['comps'] = make_layout((2, 1, 3)); finish(h); h['notes'].append('usual camera colour layout assumed')
+        ref = planes_dc(h, thumb)[:, :len(h['comps'])] if thumb else None
+        final, have, report = restart_salvage(d, h, marks, ref, log); runs = [{}]
+        for x in h['notes']: log('  '+x)
+        if ref is not None:                             # match thumbnail tones to the photo
+            m = mcu_means(h, final); cal = runs[0]['cal'] = []
+            for c in range(m.shape[1]):
+                ok = have & (np.abs(ref[:, c]-m[:, c]) < 40)
+                k = np.polyfit(ref[ok, c], m[ok, c], 1) if c == 0 else [1, np.median(m[ok, c]-ref[ok, c])]
+                cal.append([float(k[0]), float(k[1])])
+        h['rebuilt'] = True
+        return write_results(d, h, P, final, have, runs, report, [], ref, thumb, log)
     damage, end = find_damage(d, h['scan'])
     if h['guess_layout']:
         gaps = sorted(zip([h['scan']]+[b for _, b in damage], [a for a, _ in damage]+[end]), key=lambda t: t[0]-t[1])[:3]
@@ -890,7 +990,10 @@ def repair(path, outdir, log=print, reference=None):
     for i, (ci, _, _) in enumerate(h['layout']):        # keep within what a JPEG can store
         lim = 1100//h['q'][h['comps'][ci]['tq']][0]; final[:, i, 0] = final[:, i, 0].clip(-max(lim, 1), max(lim, 1)).clip(-1023, 1023)
 
-    # 4. write results
+    return write_results(d, h, P, final, have, runs, report, damage, ref, thumb, log)
+
+
+def write_results(d, h, P, final, have, runs, report, damage, ref, thumb, log):
     head = build_head(h, d) if h['rebuilt'] or h['notes'] else d[:h['scan']]
     grey = final.copy(); grey[~have] = 0
     blank = encode(h, head, grey)

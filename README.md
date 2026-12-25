@@ -21,6 +21,7 @@ Repairs JPEG photos with damaged data, including many that no viewer can open. T
 1. If the header is damaged, it collects the parts that survive. It replaces the rest from the reference photo, the EXIF data, the standard JPEG tables, or by working them out from the picture data.
 2. It finds damaged stretches by looking for byte values that cannot occur in JPEG data, and for long runs of one repeated byte.
 3. It picks up the block boundaries again after each stretch and cuts off the noise.
+   In files with restart markers (many cameras write them), each marker resets the colour and numbers its position, so those pieces need less guessing.
 4. It places all recovered pieces together, using the thumbnail, the row above, the picture's edges and the number of bytes lost. This fixes slipped rows.
 5. It corrects each piece's colour to match the thumbnail or its neighbours.
 6. It writes a new JPEG from the original compressed blocks, without recompressing them.
@@ -32,5 +33,7 @@ Repairs JPEG photos with damaged data, including many that no viewer can open. T
 - If the quantisation tables are lost and no reference is given, contrast and fine detail are approximate.
 - If the start of the file has been cut off, the picture comes out shorter by the missing rows.
 - With a destroyed header, the photo must use the standard Huffman tables. Many cameras do; files saved with "optimised" compression do not.
-- Progressive JPEGs and files with restart markers are not handled yet.
+- Progressive JPEGs are not handled yet.
+- In files with restart markers, a stretch between two markers is kept only if it is undamaged.
+- Two photos from the same camera can use different quality tables. If a `--reference` result has harsh or flat contrast, try another reference photo.
 - Without a thumbnail, a slip hidden inside an undamaged-looking stretch is not detected.
