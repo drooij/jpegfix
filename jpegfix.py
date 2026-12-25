@@ -527,7 +527,7 @@ def restart_salvage(d, h, marks, ref, log):
     size = np.median([b-a for a, b, *_ in segs])+2
     for b in blocks:
         n = [s[1]-s[0]+2 for s in b]; b_ = np.concatenate([s[3] for s in b])
-        b[:] = [dict(a=b[0][0], z=b[-1][1], k=b[0][2], n=len(b), co=b_, m=mcu_means(h, b_), w=wrap_fit(edge_steps(h, b_), h['mx']) if len(b_) > h['mx'] else None, d0=np.mean(n[:60]), d1=np.mean(n[-60:]))]
+        b[:] = [dict(a=b[0][0], z=b[-1][1], k=b[0][2], n=len(b), co=b_, m=mcu_means(h, b_), w=wrap_fit(edge_steps(h, b_), h['mx'], 3) if len(b_) > h['mx'] else None, d0=np.mean(n[:60]), d1=np.mean(n[-60:]))]
     blocks = [b[0] for b in blocks]
     # beam search over positions; each state remembers the colours laid down so far
     beam = [(0.0, 0, np.full((N, len(h['comps'])), np.nan), [])]; pz = h['scan'] if h['scan_known'] else 0; pd = blocks[0]['d0']
@@ -647,7 +647,11 @@ def encode(h, head, coefs, tail=b'\xff\xd9'):
 def picture_coefs(h, img):
     """Quantised coefficients of a full-size RGB picture, in MCU order."""
     W, H = h['mx']*h['mcuw'], h['my']*h['mcuh']
-    ycc = np.asarray(img.convert('YCbCr').resize((W, H), Image.BICUBIC)).astype(float)-128
+    return plane_coefs(h, np.asarray(img.convert('YCbCr').resize((W, H), Image.BICUBIC)).astype(float)-128)
+
+
+def plane_coefs(h, ycc):
+    H, W = ycc.shape[:2]
     out = np.zeros((h['mx']*h['my'], len(h['layout']), 64), int)
     zz = np.array(ZZ)
     for ph, (ci, bx, by) in enumerate(h['layout']):
@@ -807,13 +811,36 @@ def edge_steps(h, co):
     return tot
 
 
-def wrap_fit(e, mx):
+def wrap_fit(e, mx, cap=1.5):
     """The right and left edges of a picture seldom match, so abrupt steps should
     fall exactly where rows wrap. Returns a cost for each possible start column."""
-    base = np.median(e)+0.5; z = np.log((e+0.5)/base).clip(-1, 3)
+    base = np.median(e)+0.5; z = np.log((e+0.5)/base).clip(-1, cap)
     out = np.zeros(mx)
     for col in range(mx): k = (-col) % mx; out[col] = -5*z[k if k else mx::mx][:12].sum()
     return out
+
+
+def edge_lines(h, co, S=4):
+    """Top pixel line of a run's first row of units and bottom line of its last,
+    as S samples per unit. Shapes: (units, S, components)."""
+    out = []
+    for c, y, rows in ((co[:h['mx']], 0, slice(0, 2)), (co[-h['mx']:], -1, slice(6, 8))):
+        v = np.zeros((len(c), S, len(h['comps'])))
+        for ci, cc in enumerate(h['comps']):
+            by = y % cc['V']
+            line = np.concatenate([pixels(h, c, ph)[:, rows].mean(1) for ph, l in enumerate(h['layout']) if l[0] == ci and l[2] == by], 1)
+            v[:, :, ci] = line.reshape(len(c), S, -1).mean(2)
+        out.append(v)
+    return out
+
+
+def line_fit(a, b, g, mx):
+    """As join_fit, but compares the pixel lines on either side of the gap.
+    a: bottom line of the run above, b: top line of the run below."""
+    idx = len(a)+g+np.arange(len(b)); k = idx-mx*((idx-len(a))//mx+1); ok = k >= 0
+    if ok.sum() < min(40, mx//3): return 0.0
+    dif = b[ok]-a[k[ok]]; off = np.median(dif, (0, 1))
+    return 0.6*ok.sum()*np.log(np.abs(dif-off).clip(0, 60).mean()+1)
 
 
 def join_fit(a, b, g, mx):
@@ -830,7 +857,7 @@ def place_all(h, runs, ref, log):
     any), the row above it, the row wrap, and the number of bytes lost between."""
     N, mx = h['mx']*h['my'], h['mx']; ms = [r['m'] for r in runs]; Ls = [len(m) for m in ms]
     dens = [(r['bytes'][1]-r['bytes'][0])/max(len(m), 1) for r, m in zip(runs, ms)]
-    cost = None; back = []
+    cost = None; back = []; lines = [edge_lines(h, r['co']) for r in runs]
     for i, r in enumerate(runs):
         u = np.full(N+1, np.inf); top = N-sum(Ls[i:]); p = np.arange(top+1)
         u[:top+1] = wrap_fit(r['e'], mx)[p % mx]
@@ -853,7 +880,7 @@ def place_all(h, runs, ref, log):
         for g in range(lo, hi+1):
             s = Ls[i-1]+g
             if s > N: break
-            t = cost[:N+1-s] + join_fit(ms[i-1], ms[i], g, mx)[0] + 0.5*((g-e)/(0.15*e+4))**2
+            t = cost[:N+1-s] + line_fit(lines[i-1][1], lines[i][0], g, mx) + 0.5*((g-e)/(0.1*e+4))**2
             b = t < new[s:]; new[s:][b] = t[b]; bk[s:][b] = g
         cost = new+u; back.append(bk)
         if not np.isfinite(cost).any(): raise Unsupported('the recovered pieces do not fit together')
@@ -993,11 +1020,75 @@ def repair(path, outdir, log=print, reference=None):
     return write_results(d, h, P, final, have, runs, report, damage, ref, thumb, log)
 
 
+def planes(h, coefs):
+    """Full-size Y, Cb, Cr planes (minus 128) straight from the coefficients, so
+    grey areas do not bleed into their neighbours."""
+    W, H = h['mx']*h['mcuw'], h['my']*h['mcuh']; out = np.zeros((H, W, len(h['comps'])), np.float32)
+    for ph, (ci, bx, by) in enumerate(h['layout']):
+        c = h['comps'][ci]; fy, fx = h['mcuh']//(8*c['V']), h['mcuw']//(8*c['H'])
+        for r in range(0, len(coefs), 8*h['mx']):       # a few rows at a time, to save memory
+            b = pixels(h, coefs[r:r+8*h['mx']], ph).repeat(fy, 1).repeat(fx, 2)
+            n = len(b)//h['mx']; y0 = r//h['mx']*h['mcuh']
+            v = out[y0:y0+n*h['mcuh'], :, ci].reshape(n, h['mcuh'], h['mx'], h['mcuw'])
+            v[:, by*8*fy:(by+1)*8*fy, :, bx*8*fx:(bx+1)*8*fx] = b.reshape(n, h['mx'], 8*fy, 8*fx).transpose(0, 2, 1, 3)
+    return out.clip(-128, 127)
+
+
+def box(a, r):
+    """Moving average over 2r+1 columns."""
+    p = np.pad(a, ((r+1, r),)+((0, 0),)*(a.ndim-1), mode='edge'); s = np.cumsum(p, 0, dtype=np.float64)
+    return (s[2*r+1:]-s[:-2*r-1])/(2*r+1)
+
+
+def blend_gaps(h, coefs, have, guide=None, slant=True):
+    """Fill lost areas from the rows above and below, following slanted edges. The
+    result is a guess at the picture, not recovered data."""
+    pic = planes(h, coefs); H, W, C = pic.shape; mw, mh = h['mcuw'], h['mcuh']
+    grid = have.reshape(h['my'], h['mx']); known = grid.repeat(mw, 1)
+    g = guide if guide is not None else np.zeros((1, 1, C), np.float32)
+    G = (lambda y, x: g[y, x]) if guide is not None else (lambda y, x: 0)
+    spans = {}
+    for x in range(h['mx']):                            # vertical extent of every gap
+        m = np.flatnonzero(np.diff(np.concatenate([[1], grid[:, x], [1]]).astype(int)))
+        for a, b in zip(m[::2], m[1::2]): spans.setdefault((int(a), int(b)), []).append(x)
+    out = pic.copy(); X = np.arange(W)
+    for (a, b), cols in spans.items():
+        y0, y1 = a*mh, b*mh; n = y1-y0; xs = (np.array(cols)[:, None]*mw+np.arange(mw)).ravel()
+        t = ((np.arange(n)+0.5)/n)[:, None]
+        if a == 0 and b == h['my']: continue
+        if a == 0 or b == h['my']:                      # at the picture's edge only one side is known
+            y = y1 if a == 0 else y0-1; yy = np.arange(y0, y1)[:, None]
+            soft = box(pic[y]-G(y, X), 12)[xs]; out[yy, xs] = soft[None]+G(yy, xs); continue
+        A = pic[y0-3:y0].mean(0); B = pic[y1:y1+3].mean(0); okA, okB = known[a-1], known[b]
+        d = np.zeros(W, int)
+        if slant:
+            D = min(2*n, 64); ds = np.arange(-D, D+1); cost = np.empty((len(ds), len(xs)))
+            for i, s in enumerate(ds):                  # s: sideways travel of an edge crossing the gap
+                p, q = X-s//2, X-s//2+s; ok = (p >= 0) & (p < W) & (q >= 0) & (q < W); p, q = p.clip(0, W-1), q.clip(0, W-1)
+                ok &= okA[p] & okB[q]
+                e = np.abs(A[p]-B[q]).mean(1).clip(0, 40); e[~ok] = 40
+                cost[i] = box(e, 6+n//4)[xs]
+            cost += (0.6+0.06*cost[D])*np.abs(ds)[:, None]**0.5
+            best = cost.argmin(0); keep = cost[best, np.arange(len(xs))] < 0.8*cost[D]
+            d[xs] = np.where(keep, ds[best], 0)
+            d = np.rint(box(np.median(np.lib.stride_tricks.sliding_window_view(np.pad(d, 8, mode='edge'), 17), 1), 4)).astype(int)
+        s = d[xs][None]; p = np.rint(xs-s*t).astype(int).clip(0, W-1); q = np.rint(xs+s*(1-t)).astype(int).clip(0, W-1)
+        p = np.where(okA[p], p, xs); q = np.where(okB[q], q, xs)
+        # keep detail near each edge, less of it further in, so that lines do not look combed
+        top, bot = pic[y0-1]-G(y0-1, X), pic[y1]-G(y1, X); r = max(2, n//6)
+        ts, bs = box(top, r), box(bot, r); f = np.exp(-(np.arange(n)+0.5)/4)[:, None, None]
+        u = ts[p]+(top[p]-ts[p])*f; v = bs[q]+(bot[q]-bs[q])*f[::-1]
+        yy = np.arange(y0, y1)[:, None]
+        out[yy, xs] = u*(1-t[..., None])+v*t[..., None]+G(yy, xs)
+    return out
+
+
 def write_results(d, h, P, final, have, runs, report, damage, ref, thumb, log):
     head = build_head(h, d) if h['rebuilt'] or h['notes'] else d[:h['scan']]
     grey = final.copy(); grey[~have] = 0
     blank = encode(h, head, grey)
     open(P('-recovered-only.jpg'), 'wb').write(blank)
+    guide = None
     if ref is not None:
         t = thumb
         y = np.asarray(t.convert('YCbCr')).astype(float)-128
@@ -1005,7 +1096,12 @@ def write_results(d, h, P, final, have, runs, report, damage, ref, thumb, log):
         t = Image.fromarray(np.rint(y+128).clip(0, 255).astype('u1'), 'YCbCr').convert('RGB')
         fill = picture_coefs(h, t.resize((h['mx']*h['mcuw'], h['my']*h['mcuh']), Image.BICUBIC))
         full = final.copy(); full[~have] = fill[~have]
-        out = encode(h, head, full); open(P('-repaired.jpg'), 'wb').write(out)
+        open(P('-repaired.jpg'), 'wb').write(encode(h, head, full))
+        guide = np.asarray(t.convert('YCbCr').resize((h['mx']*h['mcuw'], h['my']*h['mcuh']), Image.BICUBIC))[:, :, :len(h['comps'])].astype(np.float32)-128
+    if not have.all():
+        fill = plane_coefs(h, blend_gaps(h, final, have, guide, slant=guide is None))
+        full = final.copy(); full[~have] = fill[~have]
+        out = encode(h, head, full); open(P('-blended.jpg'), 'wb').write(out)
         im = Image.open(io.BytesIO(out)).convert('RGB'); a = np.asarray(im).copy()
         mk = np.kron(~have.reshape(h['my'], h['mx']), np.ones((h['mcuh'], h['mcuw']), bool))[:h['h'], :h['w']]
         a[mk] = (a[mk]*0.55 + np.array([255, 0, 160])*0.45).astype('u1')
